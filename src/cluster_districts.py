@@ -6,21 +6,35 @@ Groups the 144 New York PUMAs into 26 districts so that:
   * PUMAs in the same district have similar community profiles, and
   * district populations are as equal as whole PUMAs allow.
 
-Clustering: scikit-learn AgglomerativeClustering (Ward linkage) with a
-connectivity matrix, so only neighboring groups can ever be merged. That makes
-every district connected by construction. It does not look at population.
+Every clustering method goes through the SAME steps, so that the method is
+the only thing that differs between results (see "What stays fixed between
+experiments" in the README):
 
-Population repair: balance_population repeatedly moves one border PUMA to a
-neighboring district when that makes populations more equal (or passes PUMAs
-along a chain of districts when no single move helps), without ever splitting
-a district, until every district is within the tolerance or nothing helps.
+  1. Clustering (--method), which does not look at population:
+     * agglomerative: scikit-learn AgglomerativeClustering (Ward linkage) with
+       a connectivity matrix, so only neighboring groups can ever be merged.
+       Uses the PCA profile vectors; every district is connected by construction.
+     * spectral: scikit-learn SpectralClustering on the step 3 similarity
+       graph (edge weight = profile similarity, only between neighbors). It
+       cuts the graph where similarity is low. Districts are usually, but not
+       always, connected.
+  2. Contiguity repair: any district in several pieces keeps its most
+     populated piece; each other piece joins the neighboring district it is
+     most similar to. Does nothing when every district is already connected.
+  3. Population balance: balance_population repeatedly moves one border PUMA
+     to a neighboring district when that makes populations more equal (or
+     passes PUMAs along a chain of districts when no single move helps),
+     without ever splitting a district, until every district is within the
+     tolerance or nothing helps.
 
 Inputs:  results/puma_profiles.csv (step 2), results/puma_edges.csv (step 3)
-Output:  results/districts_agglomerative.csv with one row per PUMA:
+Output:  results/districts_<method>.csv with one row per PUMA:
     PUMA, population, district_raw, district
+    (district_raw = straight from the clustering, district = after repair and balancing)
 
 Usage (run from the project root folder, with .venv activated):
     python src\\cluster_districts.py
+    python src\\cluster_districts.py --method spectral
     python src\\cluster_districts.py --tolerance 0.10
 """
 
@@ -29,7 +43,7 @@ import argparse
 import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix
-from sklearn.cluster import AgglomerativeClustering
+from sklearn.cluster import AgglomerativeClustering, SpectralClustering
 
 from puma_graph import find_connected_pieces, load_edges, load_profiles, neighbors_from_edges, profile_columns
 from puma_profiles import RESULTS_DIR
@@ -45,7 +59,17 @@ NUMBER_OF_DISTRICTS = 26
 # Balancing stops once every district is within +-5% of the ideal population
 POPULATION_TOLERANCE = 0.05
 
-OUTPUT_PATH = RESULTS_DIR / "districts_agglomerative.csv"
+# Clustering methods that can be chosen with --method
+METHODS = ["agglomerative", "spectral"]
+DEFAULT_METHOD = "agglomerative"
+
+# Seed for methods with a random part (spectral). Agglomerative ignores it.
+RANDOM_STATE = 0
+
+
+def output_path(method):
+    """Path of the district CSV for one method, e.g. results/districts_spectral.csv."""
+    return RESULTS_DIR / ("districts_" + method + ".csv")
 
 
 # ---------------------------------------------------------------------------
@@ -69,6 +93,30 @@ def build_connectivity_matrix(pumas, neighbors):
     return csr_matrix((values, (rows, columns)), shape=(len(pumas), len(pumas)))
 
 
+def build_similarity_matrix(pumas, edges):
+    """
+    Sparse symmetric matrix: entry (i, j) = similarity of PUMA i and PUMA j
+    (column "similarity" of the step 3 edge table) if they are neighbors, else 0.
+    """
+    position = {}
+    for index, puma in enumerate(pumas):
+        position[puma] = index
+
+    rows = []
+    columns = []
+    values = []
+    for puma_a, puma_b, similarity in zip(edges["PUMA_A"], edges["PUMA_B"], edges["similarity"]):
+        # Each edge is listed once in the table; put it in both (A, B) and (B, A)
+        rows.append(position[puma_a])
+        columns.append(position[puma_b])
+        values.append(similarity)
+        rows.append(position[puma_b])
+        columns.append(position[puma_a])
+        values.append(similarity)
+
+    return csr_matrix((values, (rows, columns)), shape=(len(pumas), len(pumas)))
+
+
 def cluster_agglomerative(pumas, vectors, neighbors, number_of_districts):
     """
     Ward agglomerative clustering, allowed to merge only neighboring groups.
@@ -82,6 +130,108 @@ def cluster_agglomerative(pumas, vectors, neighbors, number_of_districts):
     )
     labels = model.fit_predict(vectors)
     return pd.Series(labels, index=pumas)
+
+
+def cluster_spectral(pumas, edges, number_of_districts, random_state=RANDOM_STATE):
+    """
+    Spectral clustering of the PUMA similarity graph from step 3.
+
+    It looks for the split into number_of_districts groups that cuts as little
+    similarity as possible (normalized cut), relative to each group's size.
+    Only neighbors have an edge, so a cut always runs along PUMA borders.
+    assign_labels="cluster_qr" turns the spectral embedding into labels
+    without k-means, so the result does not depend on random starting points.
+    Returns a Series PUMA -> district number.
+    """
+    similarity = build_similarity_matrix(pumas, edges)
+    model = SpectralClustering(
+        n_clusters=number_of_districts,
+        affinity="precomputed",     # use our similarity graph as it is
+        assign_labels="cluster_qr",
+        random_state=random_state,
+    )
+    labels = model.fit_predict(similarity)
+
+    found = len(set(labels))
+    if found != number_of_districts:
+        raise ValueError("Spectral clustering found " + str(found) + " districts instead of "
+                         + str(number_of_districts))
+    return pd.Series(labels, index=pumas)
+
+
+def cluster(method, pumas, vectors, neighbors, edges, number_of_districts, random_state=RANDOM_STATE):
+    """Run one clustering method (a name from METHODS). Returns a Series PUMA -> district number."""
+    if method == "agglomerative":
+        return cluster_agglomerative(pumas, vectors, neighbors, number_of_districts)
+    if method == "spectral":
+        return cluster_spectral(pumas, edges, number_of_districts, random_state)
+    raise ValueError("Unknown clustering method: " + str(method))
+
+
+# ---------------------------------------------------------------------------
+# Contiguity repair
+# ---------------------------------------------------------------------------
+
+def similarity_lookup(edges):
+    """Dict (PUMA_A, PUMA_B) -> similarity, with both orders of every edge."""
+    lookup = {}
+    for puma_a, puma_b, similarity in zip(edges["PUMA_A"], edges["PUMA_B"], edges["similarity"]):
+        lookup[(puma_a, puma_b)] = similarity
+        lookup[(puma_b, puma_a)] = similarity
+    return lookup
+
+
+def repair_contiguity(assignment, neighbors, edges, population):
+    """
+    Make every district one connected piece.
+
+    For each district made of several pieces, the piece with the most people
+    stays. Every other piece joins the neighboring district it shares the
+    most similarity with (sum of the edge similarities across the border).
+    Pieces always move whole, so this never creates new pieces, and the
+    number of districts does not change.
+
+    Returns (new assignment Series, number of PUMAs moved).
+    Districts that are already connected are left untouched, so for an
+    assignment that is already connected this changes nothing.
+    """
+    assignment = assignment.copy()
+    similarity = similarity_lookup(edges)
+    pumas_moved = 0
+
+    while True:
+        moved_a_piece = False
+
+        for district in sorted(assignment.unique()):
+            pieces = find_connected_pieces(members_of(assignment, district), neighbors)
+            if len(pieces) <= 1:
+                continue
+
+            # Keep the most populated piece; sorted() of the PUMAs breaks ties the same way every run
+            pieces.sort(key=lambda piece: (population[list(piece)].sum(), sorted(piece)), reverse=True)
+
+            for piece in pieces[1:]:
+                # Total similarity from this piece to each neighboring district
+                border_similarity = {}
+                for puma in piece:
+                    for neighbor in neighbors[puma]:
+                        other_district = assignment[neighbor]
+                        if neighbor in piece or other_district == district:
+                            continue
+                        border_similarity[other_district] = (border_similarity.get(other_district, 0.0)
+                                                             + similarity[(puma, neighbor)])
+
+                # Most similar neighboring district (lowest number on a tie)
+                best = sorted(border_similarity, key=lambda other: (-border_similarity[other], other))[0]
+                for puma in piece:
+                    assignment[puma] = best
+                    pumas_moved = pumas_moved + 1
+                moved_a_piece = True
+
+        if not moved_a_piece:
+            break
+
+    return assignment, pumas_moved
 
 
 # ---------------------------------------------------------------------------
@@ -321,8 +471,25 @@ def profile_variance_explained(assignment, vectors, population):
     return 1.0 - within / total
 
 
-def summarize(stage_name, assignment, neighbors, population, vectors):
-    """Print one line with the key quality numbers of an assignment."""
+def similarity_cut(assignment, edges):
+    """
+    Share of the graph's total edge similarity that crosses district borders,
+    from 0 to 1. Lower = fewer pairs of similar neighbors were split apart.
+    (This is close to what spectral clustering optimizes, just as profile
+    variance explained is what Ward optimizes, so both are always reported.)
+    """
+    district_a = assignment[edges["PUMA_A"]].to_numpy()
+    district_b = assignment[edges["PUMA_B"]].to_numpy()
+    crosses_border = district_a != district_b
+    return edges["similarity"][crosses_border].sum() / edges["similarity"].sum()
+
+
+def evaluate(assignment, neighbors, population, vectors, edges):
+    """
+    The key quality numbers of an assignment, as a dict:
+        districts, split_districts, worst_deviation (0.05 = 5%),
+        profile_variance_explained (0-1), similarity_cut (0-1)
+    """
     ideal = population.sum() / assignment.nunique()
     district_population = population.groupby(assignment).sum()
     deviation = (district_population - ideal) / ideal
@@ -333,13 +500,24 @@ def summarize(stage_name, assignment, neighbors, population, vectors):
         if len(find_connected_pieces(members_of(assignment, district), neighbors)) > 1:
             disconnected = disconnected + 1
 
-    explained = profile_variance_explained(assignment, vectors, population)
+    return {
+        "districts": assignment.nunique(),
+        "split_districts": disconnected,
+        "worst_deviation": deviation.abs().max(),
+        "profile_variance_explained": profile_variance_explained(assignment, vectors, population),
+        "similarity_cut": similarity_cut(assignment, edges),
+    }
 
+
+def summarize(stage_name, assignment, neighbors, population, vectors, edges):
+    """Print one line with the key quality numbers of an assignment."""
+    scores = evaluate(assignment, neighbors, population, vectors, edges)
     print("  " + stage_name.ljust(18)
-          + "districts " + str(assignment.nunique()).rjust(3)
-          + " | split districts " + str(disconnected).rjust(2)
-          + " | worst pop. deviation " + ("%+.1f%%" % (100 * deviation.abs().max())).rjust(7)
-          + " | profile variance explained " + ("%.1f%%" % (100 * explained)).rjust(6))
+          + "districts " + str(scores["districts"]).rjust(3)
+          + " | split districts " + str(scores["split_districts"]).rjust(2)
+          + " | worst pop. deviation " + ("%+.1f%%" % (100 * scores["worst_deviation"])).rjust(7)
+          + " | profile variance explained " + ("%.1f%%" % (100 * scores["profile_variance_explained"])).rjust(6)
+          + " | similarity cut " + ("%.1f%%" % (100 * scores["similarity_cut"])).rjust(6))
 
 
 def print_district_table(assignment, population):
@@ -370,19 +548,14 @@ def renumber_districts(assignment):
 
 
 # ---------------------------------------------------------------------------
-# Main
+# The full step 4 pipeline (shared by every method)
 # ---------------------------------------------------------------------------
 
-def main():
-    """Load the step 2 and 3 results, cluster, balance, evaluate, and save."""
-    parser = argparse.ArgumentParser(description="Group PUMAs into contiguous, population-balanced districts.")
-    parser.add_argument("--districts", type=int, default=NUMBER_OF_DISTRICTS,
-                        help="Number of districts (default: 26)")
-    parser.add_argument("--tolerance", type=float, default=POPULATION_TOLERANCE,
-                        help="Allowed population deviation, e.g. 0.05 = +-5%% (default: 0.05)")
-    arguments = parser.parse_args()
-
-    # Inputs from steps 2 and 3
+def load_inputs():
+    """
+    Load the step 2 and 3 results.
+    Returns (pumas, vectors, population, neighbors, edges).
+    """
     profiles = load_profiles()
     edges = load_edges()
     neighbors = neighbors_from_edges(edges)
@@ -390,34 +563,79 @@ def main():
     pumas = list(profiles.index)
     vectors = profiles[profile_columns(profiles)]
     population = profiles["population"]
+    return pumas, vectors, population, neighbors, edges
 
-    print("PUMAs:", len(pumas), "| districts:", arguments.districts,
+
+def build_districts(method, pumas, vectors, population, neighbors, edges,
+                    number_of_districts=NUMBER_OF_DISTRICTS, tolerance=POPULATION_TOLERANCE,
+                    random_state=RANDOM_STATE):
+    """
+    Run the same three steps for any method: cluster -> repair contiguity -> balance population.
+    Returns a dict with the assignment after each step ("raw", "repaired",
+    "balanced") and how many changes each step made.
+    """
+    raw = cluster(method, pumas, vectors.to_numpy(), neighbors, edges, number_of_districts, random_state)
+    repaired, repair_moves = repair_contiguity(raw, neighbors, edges, population)
+    balanced, single_moves, chain_moves = balance_population(repaired, neighbors, population, tolerance)
+    return {
+        "raw": raw,
+        "repaired": repaired,
+        "balanced": balanced,
+        "repair_moves": repair_moves,
+        "single_moves": single_moves,
+        "chain_moves": chain_moves,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    """Load the step 2 and 3 results, cluster, repair, balance, evaluate, and save."""
+    parser = argparse.ArgumentParser(description="Group PUMAs into contiguous, population-balanced districts.")
+    parser.add_argument("--method", default=DEFAULT_METHOD, choices=METHODS,
+                        help="Clustering method (default: agglomerative)")
+    parser.add_argument("--districts", type=int, default=NUMBER_OF_DISTRICTS,
+                        help="Number of districts (default: 26)")
+    parser.add_argument("--tolerance", type=float, default=POPULATION_TOLERANCE,
+                        help="Allowed population deviation, e.g. 0.05 = +-5%% (default: 0.05)")
+    parser.add_argument("--seed", type=int, default=RANDOM_STATE,
+                        help="Random seed for methods that use one (default: 0)")
+    arguments = parser.parse_args()
+
+    pumas, vectors, population, neighbors, edges = load_inputs()
+
+    print("Method:", arguments.method, "| PUMAs:", len(pumas), "| districts:", arguments.districts,
           "| population tolerance: +-" + str(round(100 * arguments.tolerance, 1)) + "%")
     print()
 
-    # Step 1: agglomerative clustering (districts are connected by construction)
-    raw = cluster_agglomerative(pumas, vectors.to_numpy(), neighbors, arguments.districts)
-    summarize("raw clustering", raw, neighbors, population, vectors)
+    result = build_districts(arguments.method, pumas, vectors, population, neighbors, edges,
+                             arguments.districts, arguments.tolerance, arguments.seed)
+    raw = result["raw"]
+    balanced = result["balanced"]
 
-    # Step 2: population balance
-    balanced, single_moves, chain_moves = balance_population(raw, neighbors, population, arguments.tolerance)
-    summarize("after balancing", balanced, neighbors, population, vectors)
-    print("  (balancing made", single_moves, "single moves and", chain_moves, "chain moves)")
+    summarize("raw clustering", raw, neighbors, population, vectors, edges)
+    summarize("after repair", result["repaired"], neighbors, population, vectors, edges)
+    summarize("after balancing", balanced, neighbors, population, vectors, edges)
+    print("  (repair moved", result["repair_moves"], "PUMAs; balancing made", result["single_moves"],
+          "single moves and", result["chain_moves"], "chain moves)")
 
     # Consistent district numbers 1..26 for both stages
     final = renumber_districts(balanced)
     print_district_table(final, population)
 
     # Save one row per PUMA with both stages
-    result = pd.DataFrame({
+    table = pd.DataFrame({
         "population": population[pumas],
         "district_raw": renumber_districts(raw),
         "district": final,
     })
-    result.index.name = "PUMA"
-    result.to_csv(OUTPUT_PATH)
+    table.index.name = "PUMA"
+    path = output_path(arguments.method)
+    table.to_csv(path)
     print()
-    print("  Saved:", OUTPUT_PATH)
+    print("  Saved:", path)
 
 
 # Run main() only when this file is executed directly (not when imported)

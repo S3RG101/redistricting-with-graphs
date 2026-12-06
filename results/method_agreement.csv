@@ -1,0 +1,4 @@
+stage,method_a,method_b,adjusted_rand_index
+raw,agglomerative,spectral,0.2545267859021376
+repaired,agglomerative,spectral,0.2545267859021376
+balanced,agglomerative,spectral,0.3692198422488879

@@ -18,8 +18,10 @@ cluster it into district-sized communities with different dimensionality reducti
 │   ├── run_pca.py         # PCA experiment: how much each field drives the result
 │   ├── puma_profiles.py   # step 2: one community profile + population per PUMA
 │   ├── puma_graph.py      # step 3: neighboring PUMAs + similarity weights
-│   ├── cluster_districts.py  # step 4: PUMAs -> 26 connected, balanced districts
+│   ├── cluster_districts.py  # step 4: PUMAs -> 26 connected, balanced districts (--method)
+│   ├── compare_methods.py # step 4 for every method, scored side by side
 │   └── draw_districts.py  # step 5: district maps (PNG)
+├── docs/                  # plans for next steps
 ├── results/               # small CSV outputs of steps 2-4, maps/ from step 5
 └── data/                  # created by the loaders; NOT tracked by git
     ├── raw/pums/2024_5-Year/
@@ -124,35 +126,81 @@ python src\run_pca.py --sample 200000  # faster, on a random subset
 PUMS only tells us each person's PUMA (an area of ~100k-250k people), not
 their address, so districts are built from whole PUMAs (144 in NY).
 
-Run the three steps in order; each saves a CSV in `results/` that the next one reads:
+Run the steps in order; each saves a CSV in `results/` that the next one reads:
 
 ```
-python src\puma_profiles.py      # step 2 (~1 min)
-python src\puma_graph.py         # step 3 (downloads the 1.6 MB boundary file once)
-python src\cluster_districts.py  # step 4 (--tolerance 0.10 to allow +-10%)
-python src\draw_districts.py     # step 5 (downloads the 3 MB state outline once)
+python src\puma_profiles.py                       # step 2 (~1 min)
+python src\puma_graph.py                          # step 3 (downloads the 1.6 MB boundary file once)
+python src\cluster_districts.py                   # step 4, agglomerative (--tolerance 0.10 to allow +-10%)
+python src\cluster_districts.py --method spectral # step 4, spectral
+python src\compare_methods.py                     # step 4, every method side by side (~10 s)
+python src\draw_districts.py                      # step 5 (downloads the 3 MB state outline once)
+python src\draw_districts.py --method spectral    # step 5 for the spectral districts
 ```
 
 | Step | What it does | Output |
 |---|---|---|
 | 2. Profiles | PCA (26 components, ~80% of variance) on adults; average each PUMA's adults weighted by `PWGTP`; population = sum of `PWGTP` over everyone, children included | `results/puma_profiles.csv` |
 | 3. Graph | Neighbors = PUMAs whose TIGER/Line borders touch (water borders count, so Staten Island links to Brooklyn); weight = `exp(-distance² / σ²)` between profiles, σ = median neighbor distance | `results/puma_edges.csv` |
-| 4. Districts | Agglomerative (Ward) clustering into 26 districts that may only merge neighbors, so every district is connected; then balance population by moving border PUMAs (or passing them along a chain of districts) | `results/districts_agglomerative.csv` |
+| 4. Districts | Cluster into 26 districts (`--method`, see below); repair any district that is in several pieces; then balance population by moving border PUMAs (or passing them along a chain of districts) | `results/districts_<method>.csv` |
 
-"Profile variance explained" measures how similar the PUMAs inside each district
-are (0-100%, higher is more similar). The district CSV keeps both the raw and the
-balanced district of every PUMA, so both stages can be mapped.
+Clustering methods (`--method`):
+
+| Method | What it clusters | Connected districts? |
+|---|---|---|
+| `agglomerative` (default) | Ward clustering of the PC profile vectors, only ever merging neighbors | always, by construction |
+| `spectral` | Spectral clustering (normalized cut) of the step 3 similarity graph: cuts where neighbor similarity is low | usually; the repair step fixes the rest |
+
+Contiguity repair: a district in several pieces keeps its most populated piece; every other piece joins
+the neighboring district it shares the most edge similarity with. It runs for every method (and changes
+nothing when all districts are already connected).
+
+Metrics, printed for every stage:
+
+- **Profile variance explained**: how similar the PUMAs inside each district are (0-100%, higher is more
+  similar), in the PC-26 profile space, population-weighted. This is what Ward minimizes, so it favors
+  agglomerative before balancing.
+- **Similarity cut**: share of the graph's total edge similarity that crosses district borders (lower = fewer
+  similar neighbors split). This is close to what spectral optimizes, so it favors spectral.
+- **Worst population deviation** and **split districts** (should be 0).
+
+The district CSV keeps both the raw and the final district of every PUMA, so both stages can be mapped.
+
+### Comparing methods
+
+`python src\compare_methods.py` runs every method through the same pipeline for seeds 0-4 and saves
+`results/method_comparison.csv` (one row per method, seed and stage) and `results/method_agreement.csv`
+(Adjusted Rand Index between the methods' maps). Current results (identical for every seed):
+
+| Method | Stage | Worst pop. deviation | Profile variance explained | Similarity cut |
+|---|---|---|---|---|
+| agglomerative | raw | +630.6% | 87.5% | 15.8% |
+| agglomerative | balanced | 21.6% | 69.6% | 52.4% |
+| spectral | raw | 83.8% | 80.9% | 27.8% |
+| spectral | balanced | 10.9% | 72.6% | 47.8% |
+
+Neither method reaches the ±5% tolerance: balancing stops when no single or chain move helps.
+The balanced maps share little (Adjusted Rand Index 0.37).
+
+### What stays fixed between experiments
+
+To compare methods fairly, only the method under test changes. Everything else stays the same:
+data and features (`FIELD_WEIGHTS` all 1.0), the PCA-26 profiles, the step 3 graph and its similarity
+weights (σ = median neighbor distance; not tuned per method), 26 districts, the same order of steps
+(cluster → repair → balance with tolerance 0.05), the same metrics for every stage, and `random_state=0`.
+`python src\cluster_districts.py` (agglomerative) must still reproduce the committed
+`results/districts_agglomerative.csv` exactly. See `docs/next_step_spectral_clustering.md`.
 
 ## 5. District maps
 
 `src/draw_districts.py` merges each district's PUMA shapes, trims them to New York's
-land outline, and saves three maps in `results/maps/` (state view + NYC zoom):
+land outline, and saves three maps per method in `results/maps/` (state view + NYC zoom):
 
 | File | Shows |
 |---|---|
-| `districts_agglomerative.png` | final districts (after population balancing) |
-| `districts_agglomerative_raw.png` | districts straight from the clustering |
-| `population_deviation.png` | each final district's population vs the ideal (blue = too few, red = too many) |
+| `districts_<method>.png` | final districts (after repair and population balancing) |
+| `districts_<method>_raw.png` | districts straight from the clustering |
+| `population_deviation_<method>.png` | each final district's population vs the ideal (blue = too few, red = too many) |
 
 Colors only make neighboring districts different (4 colors, checked for
 color-blind safety); the number on each piece identifies the district.
