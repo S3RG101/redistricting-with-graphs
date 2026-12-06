@@ -1,16 +1,16 @@
 """
 draw_districts.py   (pipeline step 5)
 
-Draws the districts from step 4 (results/districts_agglomerative.csv) on a map
+Draws the districts from step 4 (results/districts_<method>.csv) on a map
 of New York State, with a zoomed panel for New York City (about a third of the
 PUMAs are in NYC, so its districts are too small to see on the state view).
 
-It saves three images in results/maps/:
-  * districts_agglomerative.png      final districts (after population balancing)
-  * districts_agglomerative_raw.png  districts straight from the clustering
-  * population_deviation.png         how far each final district is from the
-                                     ideal population (blue = too few people,
-                                     red = too many)
+It saves three images in results/maps/ (<method> = agglomerative, spectral, ...):
+  * districts_<method>.png             final districts (after repair and population balancing)
+  * districts_<method>_raw.png         districts straight from the clustering
+  * population_deviation_<method>.png  how far each final district is from the
+                                       ideal population (blue = too few people,
+                                       red = too many)
 
 How the map is built:
   * Each district's shape = its PUMA shapes merged together ("dissolve").
@@ -22,8 +22,10 @@ How the map is built:
 
 Usage (run from the project root folder, with .venv activated):
     python src\\draw_districts.py
+    python src\\draw_districts.py --method spectral
 """
 
+import argparse
 import urllib.request
 
 import geopandas as gpd
@@ -36,6 +38,7 @@ from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm, to_rgb
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import PercentFormatter
 
+from cluster_districts import DEFAULT_METHOD, METHODS, output_path as district_table_path
 from puma_graph import METRIC_CRS, TIGER_DIR, load_edges, load_puma_shapes, neighbors_from_edges
 from puma_profiles import RESULTS_DIR
 
@@ -44,8 +47,13 @@ from puma_profiles import RESULTS_DIR
 # Settings
 # ---------------------------------------------------------------------------
 
-DISTRICTS_PATH = RESULTS_DIR / "districts_agglomerative.csv"
 MAPS_DIR = RESULTS_DIR / "maps"
+
+# How each clustering method is named in map titles
+METHOD_LABELS = {
+    "agglomerative": "agglomerative clustering",
+    "spectral": "spectral clustering",
+}
 
 # Census cartographic state outlines (trimmed to the shoreline)
 STATE_OUTLINE_URL = "https://www2.census.gov/geo/tiger/GENZ2024/shp/cb_2024_us_state_500k.zip"
@@ -93,9 +101,9 @@ def load_land_outline():
     return new_york.geometry.union_all()
 
 
-def load_district_table():
-    """Read results/districts_agglomerative.csv (from step 4), keeping PUMA codes as text."""
-    table = pd.read_csv(DISTRICTS_PATH, dtype={"PUMA": str})
+def load_district_table(method):
+    """Read results/districts_<method>.csv (from step 4), keeping PUMA codes as text."""
+    table = pd.read_csv(district_table_path(method), dtype={"PUMA": str})
     return table.set_index("PUMA")
 
 
@@ -309,7 +317,7 @@ def draw_district_map(puma_shapes, land, neighbors, table, column, nyc_box, titl
     draw_map(districts, fill_colors, labels, label_inks, nyc_box, title, subtitle, output_path)
 
 
-def draw_deviation_map(puma_shapes, land, table, nyc_box, output_path):
+def draw_deviation_map(puma_shapes, land, table, nyc_box, method, output_path):
     """Map of the final districts colored by how far their population is from the ideal."""
     assignment = table["district"]
     districts = build_district_shapes(puma_shapes, assignment, land)
@@ -332,7 +340,7 @@ def draw_deviation_map(puma_shapes, land, table, nyc_box, output_path):
     colorbar = (colormap, norm, "Population difference from the ideal district")
     draw_map(districts, fill_colors, labels, label_inks, nyc_box,
              "How equal are the district populations?",
-             "Final agglomerative districts  ·  blue = fewer people than the ideal, red = more",
+             "Final " + method + " districts  ·  blue = fewer people than the ideal, red = more",
              output_path, colorbar)
 
 
@@ -341,20 +349,27 @@ def draw_deviation_map(puma_shapes, land, table, nyc_box, output_path):
 # ---------------------------------------------------------------------------
 
 def main():
-    """Load shapes and step 4 results, then draw and save the three maps."""
+    """Load shapes and step 4 results for one method, then draw and save the three maps."""
+    parser = argparse.ArgumentParser(description="Draw the district maps of one clustering method.")
+    parser.add_argument("--method", default=DEFAULT_METHOD, choices=METHODS,
+                        help="Which step 4 result to draw (default: agglomerative)")
+    method = parser.parse_args().method
+    label = METHOD_LABELS[method]
+
     puma_shapes = load_puma_shapes()
     land = load_land_outline()
     neighbors = neighbors_from_edges(load_edges())
-    table = load_district_table()
+    table = load_district_table(method)
     nyc_box = find_nyc_box(puma_shapes)
 
     draw_district_map(puma_shapes, land, neighbors, table, "district", nyc_box,
-                      "New York districts: agglomerative clustering + population balancing",
-                      MAPS_DIR / "districts_agglomerative.png")
+                      "New York districts: " + label + " + population balancing",
+                      MAPS_DIR / ("districts_" + method + ".png"))
     draw_district_map(puma_shapes, land, neighbors, table, "district_raw", nyc_box,
-                      "New York districts: agglomerative clustering only (before balancing)",
-                      MAPS_DIR / "districts_agglomerative_raw.png")
-    draw_deviation_map(puma_shapes, land, table, nyc_box, MAPS_DIR / "population_deviation.png")
+                      "New York districts: " + label + " only (before balancing)",
+                      MAPS_DIR / ("districts_" + method + "_raw.png"))
+    draw_deviation_map(puma_shapes, land, table, nyc_box, method,
+                       MAPS_DIR / ("population_deviation_" + method + ".png"))
 
 
 # Run main() only when this file is executed directly (not when imported)
