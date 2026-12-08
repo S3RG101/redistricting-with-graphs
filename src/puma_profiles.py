@@ -12,9 +12,16 @@ This script:
      each person by PWGTP (how many real people the row represents).
   3. Counts the population of each PUMA using EVERYONE, children included,
      because districts must have equal TOTAL population.
+  4. Also averages the FULL feature vectors (all 178 columns, before PCA)
+     per PUMA, the same way. This is the fixed "reference space" that every
+     representation (PCA, UMAP, ...) is scored in, so that changing the
+     representation does not also change the yardstick. Because PCA is
+     linear, projecting these means with the PCA gives exactly the PC1..PC26
+     profiles, so both files describe the same data.
 
-Output: results/puma_profiles.csv with one row per PUMA:
-    PUMA, population, adults_sampled, PC1, PC2, ..., PC26
+Outputs (one row per PUMA):
+    results/puma_profiles.csv       PUMA, population, adults_sampled, PC1, PC2, ..., PC26
+    results/puma_feature_means.csv  PUMA, population, adults_sampled, <178 feature columns>
 
 Usage (run from the project root folder, with .venv activated):
     python src\\puma_profiles.py
@@ -24,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.sparse import csr_matrix
 from sklearn.decomposition import PCA
 
 from features import build_feature_matrix, filter_adults
@@ -43,6 +51,28 @@ NUMBER_OF_COMPONENTS = 26
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RESULTS_DIR = PROJECT_ROOT / "results"
 PROFILES_PATH = RESULTS_DIR / "puma_profiles.csv"
+FEATURE_MEANS_PATH = RESULTS_DIR / "puma_feature_means.csv"
+
+# Representations: how a PUMA's community profile vector is made.
+#   pca       PCA fit on every adult, averaged per PUMA (this script)
+#   pca_puma  PCA fit on the 144 PUMA feature means (src/reduce_profiles.py)
+#   umap      UMAP fit on the 144 PUMA feature means (src/reduce_profiles.py)
+REPRESENTATIONS = ["pca", "pca_puma", "umap"]
+DEFAULT_REPRESENTATION = "pca"
+
+
+def representation_suffix(representation):
+    """File name suffix of a representation: "" for pca (the original files), else "_umap" etc."""
+    if representation not in REPRESENTATIONS:
+        raise ValueError("Unknown representation: " + str(representation))
+    if representation == DEFAULT_REPRESENTATION:
+        return ""
+    return "_" + representation
+
+
+def profiles_path(representation=DEFAULT_REPRESENTATION):
+    """results/puma_profiles.csv for pca, results/puma_profiles_<representation>.csv otherwise."""
+    return RESULTS_DIR / ("puma_profiles" + representation_suffix(representation) + ".csv")
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +88,8 @@ def compute_pca_coordinates(adults, number_of_components=NUMBER_OF_COMPONENTS):
     -------
     coordinates : numpy array, shape (number of adults, number_of_components)
     pca : the fitted PCA object (pca.explained_variance_ratio_ etc.)
+    features : the full feature matrix, shape (number of adults, number of feature columns)
+    feature_names : list of the feature column names
     """
     features, feature_names, transformer = build_feature_matrix(adults)
     print("Feature matrix shape (people, columns):", features.shape)
@@ -67,7 +99,7 @@ def compute_pca_coordinates(adults, number_of_components=NUMBER_OF_COMPONENTS):
 
     explained = 100 * pca.explained_variance_ratio_.sum()
     print("PCA with", number_of_components, "components explains", round(explained, 1), "% of the variance")
-    return coordinates, pca
+    return coordinates, pca, features, feature_names
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +144,32 @@ def build_puma_profiles(adults, coordinates):
     return profiles
 
 
+def build_puma_feature_means(adults, features, feature_names):
+    """
+    Weighted average of the adults' FULL feature vectors per PUMA (the
+    reference space). Same weights as build_puma_profiles (PWGTP).
+
+    Done as one sparse matrix product so the big feature matrix is never
+    copied: row p of "membership" holds the weights of the adults of PUMA p.
+
+    Returns a DataFrame indexed by PUMA with one column per feature.
+    """
+    puma_codes = adults["PUMA"].astype(str).to_numpy()
+    pumas = sorted(set(puma_codes))
+    position = {}
+    for index, puma in enumerate(pumas):
+        position[puma] = index
+
+    rows = np.array([position[code] for code in puma_codes])
+    weights = adults["PWGTP"].to_numpy(dtype=np.float64)
+    membership = csr_matrix((weights, (rows, np.arange(len(weights)))), shape=(len(pumas), len(weights)))
+
+    sums = membership @ features.astype(np.float64)       # (PUMAs, feature columns)
+    totals = np.asarray(membership.sum(axis=1)).ravel()   # total weight of each PUMA
+    means = sums / totals[:, None]
+    return pd.DataFrame(means, index=pumas, columns=feature_names)
+
+
 # ---------------------------------------------------------------------------
 # Step 2c: total population per PUMA (children included)
 # ---------------------------------------------------------------------------
@@ -134,7 +192,7 @@ def main():
     adults = filter_adults(people)
 
     # PCA coordinates for every adult
-    coordinates, pca = compute_pca_coordinates(adults)
+    coordinates, pca, features, feature_names = compute_pca_coordinates(adults)
 
     # One profile per PUMA, plus its total population
     profiles = build_puma_profiles(adults, coordinates)
@@ -151,6 +209,17 @@ def main():
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     result.to_csv(PROFILES_PATH)
 
+    # Reference space: full feature means per PUMA, with the same first columns
+    feature_means = build_puma_feature_means(adults, features, feature_names)
+    reference = result[["population", "adults_sampled"]].join(feature_means)
+    reference.index.name = "PUMA"
+    reference.to_csv(FEATURE_MEANS_PATH)
+
+    # Check: PCA is linear, so projecting the PUMA means must give the PUMA profiles
+    projected = pca.transform(feature_means.loc[result.index].to_numpy())
+    largest_gap = np.abs(projected - result[pc_columns].to_numpy()).max()
+    print("Largest gap between projected feature means and PC profiles:", "%.2e" % largest_gap)
+
     # Short summary
     print()
     print("PUMAs:", len(result))
@@ -161,6 +230,7 @@ def main():
     print("Surveyed adults per PUMA: min", int(result["adults_sampled"].min()),
           "| max", int(result["adults_sampled"].max()))
     print("Saved:", PROFILES_PATH)
+    print("Saved:", FEATURE_MEANS_PATH, "(" + str(len(feature_names)) + " feature columns)")
 
 
 # Run main() only when this file is executed directly (not when imported)

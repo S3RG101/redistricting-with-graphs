@@ -27,14 +27,25 @@ experiments" in the README):
      without ever splitting a district, until every district is within the
      tolerance or nothing helps.
 
-Inputs:  results/puma_profiles.csv (step 2), results/puma_edges.csv (step 3)
-Output:  results/districts_<method>.csv with one row per PUMA:
+Representations (--representation, see src/puma_profiles.py): every step
+that makes a decision (clustering, repair) uses the chosen representation's
+profiles and similarity graph. Every score is ALSO measured in the fixed
+reference space (results/puma_feature_means.csv: each PUMA's mean of all 178
+feature columns), which does not depend on the representation, so results of
+different representations can be compared.
+
+Inputs:  results/puma_profiles[_<representation>].csv (step 2),
+         results/puma_edges[_<representation>].csv (step 3),
+         results/puma_feature_means.csv (step 2, reference space for scoring)
+Output:  results/districts_<method>[_<representation>].csv with one row per PUMA:
     PUMA, population, district_raw, district
-    (district_raw = straight from the clustering, district = after repair and balancing)
+    (district_raw = straight from the clustering, district = after repair and balancing;
+     no suffix for the default pca representation)
 
 Usage (run from the project root folder, with .venv activated):
     python src\\cluster_districts.py
     python src\\cluster_districts.py --method spectral
+    python src\\cluster_districts.py --method spectral --representation umap
     python src\\cluster_districts.py --tolerance 0.10
 """
 
@@ -45,8 +56,10 @@ import pandas as pd
 from scipy.sparse import csr_matrix
 from sklearn.cluster import AgglomerativeClustering, SpectralClustering
 
-from puma_graph import find_connected_pieces, load_edges, load_profiles, neighbors_from_edges, profile_columns
-from puma_profiles import RESULTS_DIR
+from features import field_of_feature
+from puma_graph import (find_connected_pieces, load_edges, load_feature_means, load_profiles,
+                        neighbors_from_edges, profile_columns, reweight_edges)
+from puma_profiles import DEFAULT_REPRESENTATION, REPRESENTATIONS, RESULTS_DIR, representation_suffix
 
 
 # ---------------------------------------------------------------------------
@@ -67,9 +80,12 @@ DEFAULT_METHOD = "agglomerative"
 RANDOM_STATE = 0
 
 
-def output_path(method):
-    """Path of the district CSV for one method, e.g. results/districts_spectral.csv."""
-    return RESULTS_DIR / ("districts_" + method + ".csv")
+def output_path(method, representation=DEFAULT_REPRESENTATION):
+    """
+    Path of the district CSV for one method and representation, e.g.
+    results/districts_spectral.csv (pca) or results/districts_spectral_umap.csv.
+    """
+    return RESULTS_DIR / ("districts_" + method + representation_suffix(representation) + ".csv")
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +487,43 @@ def profile_variance_explained(assignment, vectors, population):
     return 1.0 - within / total
 
 
+def variance_explained_per_field(assignment, vectors, population):
+    """
+    Like profile_variance_explained, but separately for every field of the
+    reference space (all the columns of one field, e.g. the 23 SOCP columns,
+    count together). Returns a dict field -> value from 0 to 1.
+    Lets a field with few columns (e.g. AGEP) count as much as one with many
+    (e.g. ANC1P) when the values are averaged.
+    """
+    weights = population[vectors.index].to_numpy()
+    values = vectors.to_numpy()
+    overall_mean = np.average(values, axis=0, weights=weights)
+
+    # Total and within-district variation of every column
+    total_per_column = np.sum(weights[:, None] * (values - overall_mean) ** 2, axis=0)
+    within_per_column = np.zeros(values.shape[1])
+    for district in assignment.unique():
+        is_member = (assignment[vectors.index] == district).to_numpy()
+        member_values = values[is_member]
+        member_weights = weights[is_member]
+        district_mean = np.average(member_values, axis=0, weights=member_weights)
+        within_per_column = within_per_column + np.sum(
+            member_weights[:, None] * (member_values - district_mean) ** 2, axis=0)
+
+    # Add the columns of each field together
+    total_per_field = {}
+    within_per_field = {}
+    for column, total, within in zip(vectors.columns, total_per_column, within_per_column):
+        field = field_of_feature(column)
+        total_per_field[field] = total_per_field.get(field, 0.0) + total
+        within_per_field[field] = within_per_field.get(field, 0.0) + within
+
+    result = {}
+    for field in total_per_field:
+        result[field] = 1.0 - within_per_field[field] / total_per_field[field]
+    return result
+
+
 def similarity_cut(assignment, edges):
     """
     Share of the graph's total edge similarity that crosses district borders,
@@ -484,11 +537,33 @@ def similarity_cut(assignment, edges):
     return edges["similarity"][crosses_border].sum() / edges["similarity"].sum()
 
 
-def evaluate(assignment, neighbors, population, vectors, edges):
+def load_reference(edges):
+    """
+    The fixed reference space used to score every representation:
+      * "vectors": each PUMA's mean of all feature columns (results/puma_feature_means.csv)
+      * "edges":   the same neighbor edges, with similarities measured between
+                   those vectors (same rule as step 3: sigma = median neighbor distance)
+    """
+    feature_means = load_feature_means()
+    return {
+        "vectors": feature_means[profile_columns(feature_means)],
+        "edges": reweight_edges(edges, feature_means),
+    }
+
+
+def evaluate(assignment, neighbors, population, vectors, edges, reference=None):
     """
     The key quality numbers of an assignment, as a dict:
         districts, split_districts, worst_deviation (0.05 = 5%),
         profile_variance_explained (0-1), similarity_cut (0-1)
+    The last two are measured in the representation's own space and graph,
+    so they can only be compared between results of the SAME representation.
+
+    With a reference (from load_reference), also adds the scores in the
+    fixed reference space, which CAN be compared across representations:
+        reference_variance_explained (0-1, all feature columns together),
+        mean_field_variance_explained (0-1, average over fields),
+        reference_similarity_cut (0-1)
     """
     ideal = population.sum() / assignment.nunique()
     district_population = population.groupby(assignment).sum()
@@ -500,7 +575,7 @@ def evaluate(assignment, neighbors, population, vectors, edges):
         if len(find_connected_pieces(members_of(assignment, district), neighbors)) > 1:
             disconnected = disconnected + 1
 
-    return {
+    scores = {
         "districts": assignment.nunique(),
         "split_districts": disconnected,
         "worst_deviation": deviation.abs().max(),
@@ -508,16 +583,29 @@ def evaluate(assignment, neighbors, population, vectors, edges):
         "similarity_cut": similarity_cut(assignment, edges),
     }
 
+    if reference is not None:
+        per_field = variance_explained_per_field(assignment, reference["vectors"], population)
+        scores["reference_variance_explained"] = profile_variance_explained(
+            assignment, reference["vectors"], population)
+        scores["mean_field_variance_explained"] = float(np.mean(list(per_field.values())))
+        scores["reference_similarity_cut"] = similarity_cut(assignment, reference["edges"])
+    return scores
 
-def summarize(stage_name, assignment, neighbors, population, vectors, edges):
-    """Print one line with the key quality numbers of an assignment."""
-    scores = evaluate(assignment, neighbors, population, vectors, edges)
+
+def summarize(stage_name, assignment, neighbors, population, vectors, edges, reference=None):
+    """Print the key quality numbers of an assignment (a second line for the reference space)."""
+    scores = evaluate(assignment, neighbors, population, vectors, edges, reference)
     print("  " + stage_name.ljust(18)
           + "districts " + str(scores["districts"]).rjust(3)
           + " | split districts " + str(scores["split_districts"]).rjust(2)
           + " | worst pop. deviation " + ("%+.1f%%" % (100 * scores["worst_deviation"])).rjust(7)
           + " | profile variance explained " + ("%.1f%%" % (100 * scores["profile_variance_explained"])).rjust(6)
           + " | similarity cut " + ("%.1f%%" % (100 * scores["similarity_cut"])).rjust(6))
+    if reference is not None:
+        print("  " + "".ljust(18) + "reference space:"
+              + " variance explained " + ("%.1f%%" % (100 * scores["reference_variance_explained"])).rjust(6)
+              + " | mean over fields " + ("%.1f%%" % (100 * scores["mean_field_variance_explained"])).rjust(6)
+              + " | similarity cut " + ("%.1f%%" % (100 * scores["reference_similarity_cut"])).rjust(6))
 
 
 def print_district_table(assignment, population):
@@ -551,13 +639,13 @@ def renumber_districts(assignment):
 # The full step 4 pipeline (shared by every method)
 # ---------------------------------------------------------------------------
 
-def load_inputs():
+def load_inputs(representation=DEFAULT_REPRESENTATION):
     """
-    Load the step 2 and 3 results.
+    Load the step 2 and 3 results of one representation.
     Returns (pumas, vectors, population, neighbors, edges).
     """
-    profiles = load_profiles()
-    edges = load_edges()
+    profiles = load_profiles(representation)
+    edges = load_edges(representation)
     neighbors = neighbors_from_edges(edges)
 
     pumas = list(profiles.index)
@@ -596,6 +684,8 @@ def main():
     parser = argparse.ArgumentParser(description="Group PUMAs into contiguous, population-balanced districts.")
     parser.add_argument("--method", default=DEFAULT_METHOD, choices=METHODS,
                         help="Clustering method (default: agglomerative)")
+    parser.add_argument("--representation", default=DEFAULT_REPRESENTATION, choices=REPRESENTATIONS,
+                        help="Which PUMA profiles and similarity graph to cluster (default: pca)")
     parser.add_argument("--districts", type=int, default=NUMBER_OF_DISTRICTS,
                         help="Number of districts (default: 26)")
     parser.add_argument("--tolerance", type=float, default=POPULATION_TOLERANCE,
@@ -604,9 +694,11 @@ def main():
                         help="Random seed for methods that use one (default: 0)")
     arguments = parser.parse_args()
 
-    pumas, vectors, population, neighbors, edges = load_inputs()
+    pumas, vectors, population, neighbors, edges = load_inputs(arguments.representation)
+    reference = load_reference(edges)
 
-    print("Method:", arguments.method, "| PUMAs:", len(pumas), "| districts:", arguments.districts,
+    print("Method:", arguments.method, "| representation:", arguments.representation,
+          "| PUMAs:", len(pumas), "| districts:", arguments.districts,
           "| population tolerance: +-" + str(round(100 * arguments.tolerance, 1)) + "%")
     print()
 
@@ -615,9 +707,9 @@ def main():
     raw = result["raw"]
     balanced = result["balanced"]
 
-    summarize("raw clustering", raw, neighbors, population, vectors, edges)
-    summarize("after repair", result["repaired"], neighbors, population, vectors, edges)
-    summarize("after balancing", balanced, neighbors, population, vectors, edges)
+    summarize("raw clustering", raw, neighbors, population, vectors, edges, reference)
+    summarize("after repair", result["repaired"], neighbors, population, vectors, edges, reference)
+    summarize("after balancing", balanced, neighbors, population, vectors, edges, reference)
     print("  (repair moved", result["repair_moves"], "PUMAs; balancing made", result["single_moves"],
           "single moves and", result["chain_moves"], "chain moves)")
 
@@ -632,7 +724,7 @@ def main():
         "district": final,
     })
     table.index.name = "PUMA"
-    path = output_path(arguments.method)
+    path = output_path(arguments.method, arguments.representation)
     table.to_csv(path)
     print()
     print("  Saved:", path)

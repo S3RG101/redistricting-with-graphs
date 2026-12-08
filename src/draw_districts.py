@@ -1,11 +1,12 @@
 """
 draw_districts.py   (pipeline step 5)
 
-Draws the districts from step 4 (results/districts_<method>.csv) on a map
+Draws the districts from step 4 (results/districts_<method>[_<representation>].csv) on a map
 of New York State, with a zoomed panel for New York City (about a third of the
 PUMAs are in NYC, so its districts are too small to see on the state view).
 
-It saves three images in results/maps/ (<method> = agglomerative, spectral, ...):
+It saves three images in results/maps/ (<method> = agglomerative, spectral, ...;
+for a representation other than pca, "_<representation>" is added to every name):
   * districts_<method>.png             final districts (after repair and population balancing)
   * districts_<method>_raw.png         districts straight from the clustering
   * population_deviation_<method>.png  how far each final district is from the
@@ -23,6 +24,7 @@ How the map is built:
 Usage (run from the project root folder, with .venv activated):
     python src\\draw_districts.py
     python src\\draw_districts.py --method spectral
+    python src\\draw_districts.py --method spectral --representation umap
 """
 
 import argparse
@@ -40,7 +42,7 @@ from matplotlib.ticker import PercentFormatter
 
 from cluster_districts import DEFAULT_METHOD, METHODS, output_path as district_table_path
 from puma_graph import METRIC_CRS, TIGER_DIR, load_edges, load_puma_shapes, neighbors_from_edges
-from puma_profiles import RESULTS_DIR
+from puma_profiles import DEFAULT_REPRESENTATION, REPRESENTATIONS, RESULTS_DIR, representation_suffix
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +55,13 @@ MAPS_DIR = RESULTS_DIR / "maps"
 METHOD_LABELS = {
     "agglomerative": "agglomerative clustering",
     "spectral": "spectral clustering",
+}
+
+# How each representation is named in map titles (nothing is added for the default pca)
+REPRESENTATION_LABELS = {
+    "pca": "",
+    "pca_puma": " on PCA-of-PUMAs profiles",
+    "umap": " on UMAP profiles",
 }
 
 # Census cartographic state outlines (trimmed to the shoreline)
@@ -101,9 +110,9 @@ def load_land_outline():
     return new_york.geometry.union_all()
 
 
-def load_district_table(method):
-    """Read results/districts_<method>.csv (from step 4), keeping PUMA codes as text."""
-    table = pd.read_csv(district_table_path(method), dtype={"PUMA": str})
+def load_district_table(method, representation=DEFAULT_REPRESENTATION):
+    """Read results/districts_<method>[_<representation>].csv (from step 4), keeping PUMA codes as text."""
+    table = pd.read_csv(district_table_path(method, representation), dtype={"PUMA": str})
     return table.set_index("PUMA")
 
 
@@ -317,7 +326,7 @@ def draw_district_map(puma_shapes, land, neighbors, table, column, nyc_box, titl
     draw_map(districts, fill_colors, labels, label_inks, nyc_box, title, subtitle, output_path)
 
 
-def draw_deviation_map(puma_shapes, land, table, nyc_box, method, output_path):
+def draw_deviation_map(puma_shapes, land, table, nyc_box, method_name, output_path):
     """Map of the final districts colored by how far their population is from the ideal."""
     assignment = table["district"]
     districts = build_district_shapes(puma_shapes, assignment, land)
@@ -340,7 +349,7 @@ def draw_deviation_map(puma_shapes, land, table, nyc_box, method, output_path):
     colorbar = (colormap, norm, "Population difference from the ideal district")
     draw_map(districts, fill_colors, labels, label_inks, nyc_box,
              "How equal are the district populations?",
-             "Final " + method + " districts  ·  blue = fewer people than the ideal, red = more",
+             "Final " + method_name + " districts  ·  blue = fewer people than the ideal, red = more",
              output_path, colorbar)
 
 
@@ -353,23 +362,34 @@ def main():
     parser = argparse.ArgumentParser(description="Draw the district maps of one clustering method.")
     parser.add_argument("--method", default=DEFAULT_METHOD, choices=METHODS,
                         help="Which step 4 result to draw (default: agglomerative)")
-    method = parser.parse_args().method
-    label = METHOD_LABELS[method]
+    parser.add_argument("--representation", default=DEFAULT_REPRESENTATION, choices=REPRESENTATIONS,
+                        help="Which representation's result to draw (default: pca)")
+    arguments = parser.parse_args()
+    method = arguments.method
+    representation = arguments.representation
+    label = METHOD_LABELS[method] + REPRESENTATION_LABELS[representation]
+    suffix = representation_suffix(representation)
 
     puma_shapes = load_puma_shapes()
     land = load_land_outline()
     neighbors = neighbors_from_edges(load_edges())
-    table = load_district_table(method)
+    table = load_district_table(method, representation)
     nyc_box = find_nyc_box(puma_shapes)
+
+    # The deviation map's subtitle says "Final <name> districts"
+    if representation == DEFAULT_REPRESENTATION:
+        deviation_name = method
+    else:
+        deviation_name = method + " (" + representation + ")"
 
     draw_district_map(puma_shapes, land, neighbors, table, "district", nyc_box,
                       "New York districts: " + label + " + population balancing",
-                      MAPS_DIR / ("districts_" + method + ".png"))
+                      MAPS_DIR / ("districts_" + method + suffix + ".png"))
     draw_district_map(puma_shapes, land, neighbors, table, "district_raw", nyc_box,
                       "New York districts: " + label + " only (before balancing)",
-                      MAPS_DIR / ("districts_" + method + "_raw.png"))
-    draw_deviation_map(puma_shapes, land, table, nyc_box, method,
-                       MAPS_DIR / ("population_deviation_" + method + ".png"))
+                      MAPS_DIR / ("districts_" + method + suffix + "_raw.png"))
+    draw_deviation_map(puma_shapes, land, table, nyc_box, deviation_name,
+                       MAPS_DIR / ("population_deviation_" + method + suffix + ".png"))
 
 
 # Run main() only when this file is executed directly (not when imported)

@@ -18,11 +18,15 @@ Steps:
 
 Output: results/puma_edges.csv with one row per edge:
     PUMA_A, PUMA_B, profile_distance, similarity, added_link
+(results/puma_edges_<representation>.csv for other representations: the
+same edges, with distances and similarities measured in that representation)
 
 Usage (run from the project root folder, with .venv activated):
     python src\\puma_graph.py
+    python src\\puma_graph.py --representation umap
 """
 
+import argparse
 import urllib.request
 from pathlib import Path
 
@@ -31,7 +35,8 @@ import numpy as np
 import pandas as pd
 from libpysal.weights import Queen
 
-from puma_profiles import PROFILES_PATH, RESULTS_DIR
+from puma_profiles import (DEFAULT_REPRESENTATION, FEATURE_MEANS_PATH, REPRESENTATIONS, RESULTS_DIR,
+                           profiles_path, representation_suffix)
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +58,11 @@ TIGER_ZIP_PATH = TIGER_DIR / ("tl_" + str(TIGER_YEAR) + "_" + STATE_FIPS + "_pum
 METRIC_CRS = "EPSG:32618"
 
 EDGES_PATH = RESULTS_DIR / "puma_edges.csv"
+
+
+def edges_path(representation=DEFAULT_REPRESENTATION):
+    """results/puma_edges.csv for pca, results/puma_edges_<representation>.csv otherwise."""
+    return RESULTS_DIR / ("puma_edges" + representation_suffix(representation) + ".csv")
 
 
 # ---------------------------------------------------------------------------
@@ -189,23 +199,36 @@ def connect_separate_pieces(shapes, neighbors):
 # Step 3c: edge weights from profile similarity
 # ---------------------------------------------------------------------------
 
-def load_profiles():
-    """Read results/puma_profiles.csv (from step 2), keeping PUMA codes as text."""
-    profiles = pd.read_csv(PROFILES_PATH, dtype={"PUMA": str})
+def load_profiles(representation=DEFAULT_REPRESENTATION):
+    """Read the profiles of one representation (from step 2), keeping PUMA codes as text."""
+    profiles = pd.read_csv(profiles_path(representation), dtype={"PUMA": str})
     profiles = profiles.set_index("PUMA").sort_index()
     return profiles
 
 
+def load_feature_means():
+    """Read results/puma_feature_means.csv (the reference space, from step 2), keeping PUMA codes as text."""
+    means = pd.read_csv(FEATURE_MEANS_PATH, dtype={"PUMA": str})
+    return means.set_index("PUMA").sort_index()
+
+
+# Columns of a profiles table that are not part of the profile vector
+NON_PROFILE_COLUMNS = ["population", "adults_sampled"]
+
+
 def profile_columns(profiles):
-    """Return the names of the PCA columns (PC1, PC2, ...) of the profiles table."""
+    """
+    Return the names of the vector columns of a profiles table
+    (PC1, PC2, ... for PCA; UMAP1, UMAP2, ... for UMAP; feature names for the reference space).
+    """
     columns = []
     for column in profiles.columns:
-        if column.startswith("PC"):
+        if column not in NON_PROFILE_COLUMNS:
             columns.append(column)
     return columns
 
 
-def build_edge_table(neighbors, profiles, added_links):
+def build_edge_table(neighbors, profiles, added_links, print_sigma=True):
     """
     One row per pair of neighboring PUMAs (each pair listed once), with the
     distance between their profile vectors and the similarity weight.
@@ -239,13 +262,24 @@ def build_edge_table(neighbors, profiles, added_links):
     # sigma = median edge distance, so a "typical" pair of neighbors gets similarity exp(-1) = 0.37
     sigma = edges["profile_distance"].median()
     edges["similarity"] = np.exp(-(edges["profile_distance"] ** 2) / (sigma ** 2))
-    print("Similarity scale sigma (median neighbor distance):", round(sigma, 4))
+    if print_sigma:
+        print("Similarity scale sigma (median neighbor distance):", round(sigma, 4))
     return edges
 
 
-def load_edges():
-    """Read results/puma_edges.csv (from this step), keeping PUMA codes as text."""
-    return pd.read_csv(EDGES_PATH, dtype={"PUMA_A": str, "PUMA_B": str})
+def reweight_edges(edges, profiles):
+    """
+    Same edges (same neighbors, same added links), with distances and
+    similarities measured between the vectors of another profiles table.
+    Uses build_edge_table, so the rule (sigma = median neighbor distance) is identical.
+    """
+    added_links = list(zip(edges["PUMA_A"][edges["added_link"]], edges["PUMA_B"][edges["added_link"]]))
+    return build_edge_table(neighbors_from_edges(edges), profiles, added_links, print_sigma=False)
+
+
+def load_edges(representation=DEFAULT_REPRESENTATION):
+    """Read the edge table of one representation (from this step), keeping PUMA codes as text."""
+    return pd.read_csv(edges_path(representation), dtype={"PUMA_A": str, "PUMA_B": str})
 
 
 def neighbors_from_edges(edges):
@@ -262,9 +296,14 @@ def neighbors_from_edges(edges):
 # ---------------------------------------------------------------------------
 
 def main():
-    """Build the PUMA graph for NY and save the edges to results/puma_edges.csv."""
+    """Build the PUMA graph for NY and save the edges of one representation."""
+    parser = argparse.ArgumentParser(description="Build the PUMA neighbor graph with similarity weights.")
+    parser.add_argument("--representation", default=DEFAULT_REPRESENTATION, choices=REPRESENTATIONS,
+                        help="Which profiles to measure similarity in (default: pca)")
+    representation = parser.parse_args().representation
+
     shapes = load_puma_shapes()
-    profiles = load_profiles()
+    profiles = load_profiles(representation)
 
     # The shapes and the survey data must describe the same set of PUMAs
     pumas_in_shapes = set(shapes.index)
@@ -294,8 +333,9 @@ def main():
           "| max", round(edges["similarity"].max(), 3))
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    edges.to_csv(EDGES_PATH, index=False)
-    print("Saved:", EDGES_PATH)
+    path = edges_path(representation)
+    edges.to_csv(path, index=False)
+    print("Saved:", path)
 
 
 # Run main() only when this file is executed directly (not when imported)

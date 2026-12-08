@@ -7,6 +7,9 @@ pandas==3.1.1
 # Machine learning algorithms (K-Means, Gaussian Mixture, Spectral Clustering, ...)
 scikit-learn==1.9.1
 
+# Nonlinear dimensionality reduction (UMAP); also installs numba and pynndescent
+umap-learn==0.6.0
+
 # Deep learning / tensors (on Windows and macOS, the default PyPI build is CPU-only)
 torch==2.15.0
 
