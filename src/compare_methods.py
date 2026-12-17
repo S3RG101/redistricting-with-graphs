@@ -245,6 +245,47 @@ def print_comparison(scores, results, seeds):
             print("  " + (representation + "/" + method).ljust(30) + "same districts for every seed:", answer)
 
 
+def print_population_balance(scores):
+    """
+    Worst population deviation of each (representation, method) at every stage,
+    as a range over seeds, plus the moves the balancing step needed.
+      raw:      straight from the clustering
+      repaired: after the contiguity repair, i.e. what the balancing step starts from
+      balanced: the final map
+    The clustering itself ignores population, so raw shows how far each method
+    is from equal districts on its own.
+    """
+    print("  Population balance (worst deviation from the ideal district population):")
+    print("  " + "representation".ljust(15) + "method".ljust(15)
+          + "raw".rjust(16) + "before balancing".rjust(18) + "after balancing".rjust(18)
+          + "single moves".rjust(14) + "chain moves".rjust(13))
+    for representation in REPRESENTATIONS:
+        for method in METHODS:
+            # All rows of this representation and method (every seed and stage)
+            runs = scores[(scores["representation"] == representation) & (scores["method"] == method)]
+
+            # The worst deviation of each stage, one value per seed
+            raw = runs[runs["stage"] == "raw"]
+            repaired = runs[runs["stage"] == "repaired"]
+            balanced = runs[runs["stage"] == "balanced"]
+
+            print("  " + representation.ljust(15) + method.ljust(15)
+                  + percent_range(raw["worst_deviation"]).rjust(16)
+                  + percent_range(repaired["worst_deviation"]).rjust(18)
+                  + percent_range(balanced["worst_deviation"]).rjust(18)
+                  + number_range_whole(balanced["single_moves"]).rjust(14)
+                  + number_range_whole(balanced["chain_moves"]).rjust(13))
+
+
+def number_range_whole(values):
+    """'91' if all values are equal, else '85-97' (for counts such as moves)."""
+    low = int(values.min())
+    high = int(values.max())
+    if low == high:
+        return str(low)
+    return str(low) + "-" + str(high)
+
+
 def print_quality(quality):
     """One line per representation, with the range over seeds."""
     print("  Representation quality (before clustering, vs the reference space):")
@@ -281,6 +322,8 @@ def main():
     print_quality(quality)
     print()
     print_comparison(scores, results, arguments.seeds)
+    print()
+    print_population_balance(scores)
 
     agreement = agreement_table(results, arguments.seeds[0])
     print()

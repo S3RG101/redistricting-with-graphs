@@ -25,6 +25,7 @@ Usage (run from the project root folder, with .venv activated):
     python src\\draw_districts.py
     python src\\draw_districts.py --method spectral
     python src\\draw_districts.py --method spectral --representation umap
+    python src\\draw_districts.py --representation pca_puma --final-only   # only districts_<method>_pca_puma.png
 """
 
 import argparse
@@ -364,6 +365,8 @@ def main():
                         help="Which step 4 result to draw (default: agglomerative)")
     parser.add_argument("--representation", default=DEFAULT_REPRESENTATION, choices=REPRESENTATIONS,
                         help="Which representation's result to draw (default: pca)")
+    parser.add_argument("--final-only", action="store_true",
+                        help="Draw only the final districts map (skip the raw and population deviation maps)")
     arguments = parser.parse_args()
     method = arguments.method
     representation = arguments.representation
@@ -385,6 +388,11 @@ def main():
     draw_district_map(puma_shapes, land, neighbors, table, "district", nyc_box,
                       "New York districts: " + label + " + population balancing",
                       MAPS_DIR / ("districts_" + method + suffix + ".png"))
+
+    # With --final-only, stop after the final districts map
+    if arguments.final_only:
+        return
+
     draw_district_map(puma_shapes, land, neighbors, table, "district_raw", nyc_box,
                       "New York districts: " + label + " only (before balancing)",
                       MAPS_DIR / ("districts_" + method + suffix + "_raw.png"))

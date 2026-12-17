@@ -148,7 +148,7 @@ representations get `_<representation>` added to their file names.
 | Step | What it does | Output |
 |---|---|---|
 | 2. Profiles | PCA (26 components, ~80% of variance) on adults; average each PUMA's adults weighted by `PWGTP`; population = sum of `PWGTP` over everyone, children included. Also each PUMA's weighted mean of all 178 feature columns: the fixed **reference space** every result is scored in | `results/puma_profiles.csv`, `results/puma_feature_means.csv` |
-| 2b. Other profiles | UMAP, and PCA as a control, fit on the 144 PUMA feature means (see Representations below) | `results/puma_profiles_<representation>.csv` |
+| 2b. Other profiles | UMAP, and PCA as a control, fit on the 144 PUMA feature means (see Representations below). Also prints the share of between-PUMA variance each `pca_puma` component explains (PC1 61.5%, 3 components reach 80%, all 26 keep 99.4%) | `results/puma_profiles_<representation>.csv`, `results/pca_puma_explained_variance.csv` |
 | 3. Graph | Neighbors = PUMAs whose TIGER/Line borders touch (water borders count, so Staten Island links to Brooklyn); weight = `exp(-distance² / σ²)` between profiles, σ = median neighbor distance. Same edges for every representation; only the weights differ | `results/puma_edges[_<representation>].csv` |
 | 4. Districts | Cluster into 26 districts (`--method`, see below); repair any district that is in several pieces; then balance population by moving border PUMAs (or passing them along a chain of districts) | `results/districts_<method>[_<representation>].csv` |
 
@@ -207,16 +207,18 @@ for seeds 0-4 (UMAP is refit for each seed) and saves:
 | `results/representation_quality.csv` | before clustering: trustworthiness and distance correlations vs the reference space |
 | `results/field_variance_explained.csv` | reference variance explained per field, final maps |
 
-Current results for the final (balanced) maps, as min-max over seeds 0-4:
+Current results for the final (balanced) maps, as min-max over seeds 0-4. "Before balancing" is the worst
+deviation of the map the balancing step starts from (straight from the clustering, after the contiguity
+repair; the clustering ignores population). `compare_methods.py` prints these in its "Population balance" table:
 
-| Representation | Method | Worst pop. deviation | Reference variance explained | Mean over fields | Same map every seed? |
-|---|---|---|---|---|---|
-| pca | agglomerative | 21.6% | 69.0% | 61.2% | yes |
-| pca | spectral | 10.9% | **72.1%** | 62.3% | yes |
-| pca_puma | agglomerative | 21.6% | 64.7% | 57.8% | yes |
-| pca_puma | spectral | 13.2% | **72.8%** | 64.3% | yes |
-| umap | agglomerative | 13.2-19.2% | 65.5-71.1% (mean 68.0%) | 57.2-63.2% | no |
-| umap | spectral | 7.5-11.8% | 62.0-69.4% (mean 66.2%) | 55.6-63.1% | no |
+| Representation | Method | Worst pop. deviation before balancing | Worst pop. deviation | Reference variance explained | Mean over fields | Same map every seed? |
+|---|---|---|---|---|---|---|
+| pca | agglomerative | 630.6% | 21.6% | 69.0% | 61.2% | yes |
+| pca | spectral | 83.8% | 10.9% | **72.1%** | 62.3% | yes |
+| pca_puma | agglomerative | 482.3% | 21.6% | 64.7% | 57.8% | yes |
+| pca_puma | spectral | 116.1% | 13.2% | **72.8%** | 64.3% | yes |
+| umap | agglomerative | 282.7-332.3% | 13.2-19.2% | 65.5-71.1% (mean 68.0%) | 57.2-63.2% | no |
+| umap | spectral | 101.2% | 7.5-11.8% | 62.0-69.4% (mean 66.2%) | 55.6-63.1% | no |
 
 - UMAP does not beat PCA on the reference space. With spectral clustering it is clearly worse (66.2% vs
   72.1-72.8%): UMAP keeps nearest neighbors (trustworthiness 0.97) but not the distances between neighboring
@@ -227,6 +229,10 @@ Current results for the final (balanced) maps, as min-max over seeds 0-4:
 - UMAP gives better population balance (worst deviation 7.5-11.8% with spectral), but not reliably better
   communities.
 - Neither method reaches the ±5% tolerance: balancing stops when no single or chain move helps.
+- Before balancing, agglomerative (Ward) districts are far more unequal than spectral ones (up to 7.3x the
+  ideal population vs about 2x). Ward only looks at similarity, so a large region of very similar PUMAs can
+  end up as one district, while the normalized cut that spectral clustering uses penalizes very small pieces
+  of the graph, which keeps the districts closer in size.
 
 ### What stays fixed between experiments
 
@@ -259,6 +265,12 @@ representation other than `pca`, `_<representation>` is added to each name (e.g.
 | `population_deviation_<method>.png` | each final district's population vs the ideal (blue = too few, red = too many) |
 
 The committed UMAP maps are for seed 0, one of several quite different possible maps (see above).
+For `pca_puma` only the final maps are committed, drawn with `--final-only` (skips the raw and deviation maps):
+
+```
+python src\draw_districts.py --method agglomerative --representation pca_puma --final-only
+python src\draw_districts.py --method spectral --representation pca_puma --final-only
+```
 
 Colors only make neighboring districts different (4 colors, checked for
 color-blind safety); the number on each piece identifies the district.
