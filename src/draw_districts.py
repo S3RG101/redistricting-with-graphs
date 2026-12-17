@@ -5,13 +5,10 @@ Draws the districts from step 4 (results/districts_<method>[_<representation>].c
 of New York State, with a zoomed panel for New York City (about a third of the
 PUMAs are in NYC, so its districts are too small to see on the state view).
 
-It saves three images in results/maps/ (<method> = agglomerative, spectral, ...;
-for a representation other than pca, "_<representation>" is added to every name):
-  * districts_<method>.png             final districts (after repair and population balancing)
-  * districts_<method>_raw.png         districts straight from the clustering
-  * population_deviation_<method>.png  how far each final district is from the
-                                       ideal population (blue = too few people,
-                                       red = too many)
+It saves in results/maps/ (<method> = agglomerative or spectral; for a
+representation other than pca, "_<representation>" is added to the name):
+  * districts_<method>.png        final districts (after repair and population balancing)
+  * districts_<method>_raw.png    with --raw only: districts straight from the clustering
 
 How the map is built:
   * Each district's shape = its PUMA shapes merged together ("dissolve").
@@ -22,10 +19,9 @@ How the map is built:
     each district is what identifies it.
 
 Usage (run from the project root folder, with .venv activated):
-    python src\\draw_districts.py
+    python src\\draw_districts.py --raw          # pca + agglomerative, final and raw map
     python src\\draw_districts.py --method spectral
     python src\\draw_districts.py --method spectral --representation umap
-    python src\\draw_districts.py --representation pca_puma --final-only   # only districts_<method>_pca_puma.png
 """
 
 import argparse
@@ -37,9 +33,7 @@ import pandas as pd
 
 matplotlib.use("Agg")  # draw straight to image files, no window
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm, to_rgb
 from matplotlib.patches import Rectangle
-from matplotlib.ticker import PercentFormatter
 
 from cluster_districts import DEFAULT_METHOD, METHODS, output_path as district_table_path
 from puma_graph import METRIC_CRS, TIGER_DIR, load_edges, load_puma_shapes, neighbors_from_edges
@@ -82,11 +76,6 @@ SURFACE = "#fcfcfb"        # background, and the thin gap drawn between district
 PRIMARY_INK = "#0b0b0b"    # titles
 SECONDARY_INK = "#52514e"  # subtitles
 MUTED_INK = "#898781"      # zoom-box outline and small notes
-
-# Diverging colors for the population map: blue (too few) - gray (ideal) - red (too many)
-UNDER_COLOR = "#2a78d6"
-IDEAL_COLOR = "#f0efec"
-OVER_COLOR = "#e34948"
 
 plt.rcParams["font.family"] = ["Segoe UI", "DejaVu Sans"]
 
@@ -186,15 +175,6 @@ def color_districts(adjacency, number_of_colors):
     return colors
 
 
-def text_ink_for(fill_color):
-    """Dark text on light fills, white text on dark fills."""
-    red, green, blue = to_rgb(fill_color)
-    brightness = 0.2126 * red + 0.7152 * green + 0.0722 * blue
-    if brightness > 0.55:
-        return PRIMARY_INK
-    return "#ffffff"
-
-
 # ---------------------------------------------------------------------------
 # Drawing
 # ---------------------------------------------------------------------------
@@ -225,11 +205,10 @@ def draw_labels(axis, districts, labels, label_inks, min_area, keep_point):
                       fontsize=9, fontweight="bold", color=label_inks[district])
 
 
-def draw_map(districts, fill_colors, labels, label_inks, nyc_box, title, subtitle, output_path, colorbar=None):
+def draw_map(districts, fill_colors, labels, label_inks, nyc_box, title, subtitle, output_path):
     """
     Two panels: the whole state (left) and NYC zoomed in (right).
     fill_colors, labels and label_inks are dicts district -> value.
-    colorbar (optional) is (colormap, norm, caption) for the population map.
     """
     figure, (state_axis, nyc_axis) = plt.subplots(
         1, 2, figsize=(16, 7), gridspec_kw={"width_ratios": [1.6, 1]}, facecolor=SURFACE)
@@ -271,17 +250,6 @@ def draw_map(districts, fill_colors, labels, label_inks, nyc_box, title, subtitl
     draw_labels(nyc_axis, clipped, labels, label_inks, 0.004 * box_area, anywhere)
     nyc_axis.set_title("New York City", fontsize=12, color=SECONDARY_INK, loc="left")
 
-    # Optional color scale (population map)
-    if colorbar is not None:
-        colormap, norm, caption = colorbar
-        scale = plt.cm.ScalarMappable(norm=norm, cmap=colormap)
-        bar = figure.colorbar(scale, ax=[state_axis, nyc_axis], orientation="horizontal",
-                              fraction=0.04, pad=0.02, aspect=50)
-        bar.set_label(caption, color=SECONDARY_INK)
-        bar.ax.xaxis.set_major_formatter(PercentFormatter(xmax=1.0, decimals=0))  # 0.1 -> "10%"
-        bar.outline.set_visible(False)
-        bar.ax.tick_params(colors=SECONDARY_INK)
-
     # Title and subtitle, left-aligned
     figure.text(0.02, 0.96, title, fontsize=16, fontweight="bold", color=PRIMARY_INK)
     figure.text(0.02, 0.925, subtitle, fontsize=11, color=SECONDARY_INK)
@@ -293,7 +261,7 @@ def draw_map(districts, fill_colors, labels, label_inks, nyc_box, title, subtitl
 
 
 # ---------------------------------------------------------------------------
-# The three maps
+# District maps
 # ---------------------------------------------------------------------------
 
 def population_deviation(assignment, population):
@@ -327,46 +295,19 @@ def draw_district_map(puma_shapes, land, neighbors, table, column, nyc_box, titl
     draw_map(districts, fill_colors, labels, label_inks, nyc_box, title, subtitle, output_path)
 
 
-def draw_deviation_map(puma_shapes, land, table, nyc_box, method_name, output_path):
-    """Map of the final districts colored by how far their population is from the ideal."""
-    assignment = table["district"]
-    districts = build_district_shapes(puma_shapes, assignment, land)
-    deviation = population_deviation(assignment, table["population"])
-
-    # Symmetric scale around 0, rounded up to the next 5%
-    largest = max(abs(value) for value in deviation.values())
-    limit = 0.05 * (int(largest / 0.05) + 1)
-    colormap = LinearSegmentedColormap.from_list("deviation", [UNDER_COLOR, IDEAL_COLOR, OVER_COLOR])
-    norm = TwoSlopeNorm(vmin=-limit, vcenter=0.0, vmax=limit)
-
-    fill_colors = {}
-    label_inks = {}
-    labels = {}
-    for district in districts.index:
-        fill_colors[district] = colormap(norm(deviation[district]))
-        label_inks[district] = text_ink_for(fill_colors[district])
-        labels[district] = str(district) + "\n" + ("%+.0f%%" % (100 * deviation[district]))
-
-    colorbar = (colormap, norm, "Population difference from the ideal district")
-    draw_map(districts, fill_colors, labels, label_inks, nyc_box,
-             "How equal are the district populations?",
-             "Final " + method_name + " districts  ·  blue = fewer people than the ideal, red = more",
-             output_path, colorbar)
-
-
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
-    """Load shapes and step 4 results for one method, then draw and save the three maps."""
-    parser = argparse.ArgumentParser(description="Draw the district maps of one clustering method.")
+    """Load shapes and step 4 results for one method, then draw and save the final map (and the raw one with --raw)."""
+    parser = argparse.ArgumentParser(description="Draw the district map of one clustering method.")
     parser.add_argument("--method", default=DEFAULT_METHOD, choices=METHODS,
                         help="Which step 4 result to draw (default: agglomerative)")
     parser.add_argument("--representation", default=DEFAULT_REPRESENTATION, choices=REPRESENTATIONS,
                         help="Which representation's result to draw (default: pca)")
-    parser.add_argument("--final-only", action="store_true",
-                        help="Draw only the final districts map (skip the raw and population deviation maps)")
+    parser.add_argument("--raw", action="store_true",
+                        help="Also draw the districts straight from the clustering (before balancing)")
     arguments = parser.parse_args()
     method = arguments.method
     representation = arguments.representation
@@ -379,25 +320,16 @@ def main():
     table = load_district_table(method, representation)
     nyc_box = find_nyc_box(puma_shapes)
 
-    # The deviation map's subtitle says "Final <name> districts"
-    if representation == DEFAULT_REPRESENTATION:
-        deviation_name = method
-    else:
-        deviation_name = method + " (" + representation + ")"
-
+    # Final districts (after repair and population balancing)
     draw_district_map(puma_shapes, land, neighbors, table, "district", nyc_box,
                       "New York districts: " + label + " + population balancing",
                       MAPS_DIR / ("districts_" + method + suffix + ".png"))
 
-    # With --final-only, stop after the final districts map
-    if arguments.final_only:
-        return
-
-    draw_district_map(puma_shapes, land, neighbors, table, "district_raw", nyc_box,
-                      "New York districts: " + label + " only (before balancing)",
-                      MAPS_DIR / ("districts_" + method + suffix + "_raw.png"))
-    draw_deviation_map(puma_shapes, land, table, nyc_box, deviation_name,
-                       MAPS_DIR / ("population_deviation_" + method + suffix + ".png"))
+    # With --raw, also the districts straight from the clustering
+    if arguments.raw:
+        draw_district_map(puma_shapes, land, neighbors, table, "district_raw", nyc_box,
+                          "New York districts: " + label + " only (before balancing)",
+                          MAPS_DIR / ("districts_" + method + suffix + "_raw.png"))
 
 
 # Run main() only when this file is executed directly (not when imported)

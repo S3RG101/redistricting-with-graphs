@@ -4,14 +4,11 @@
 numpy==2.5.5
 pandas==3.1.1
 
-# Machine learning algorithms (K-Means, Gaussian Mixture, Spectral Clustering, ...)
+# Machine learning algorithms (PCA, Agglomerative and Spectral Clustering)
 scikit-learn==1.9.1
 
 # Nonlinear dimensionality reduction (UMAP); also installs numba and pynndescent
 umap-learn==0.6.0
-
-# Deep learning / tensors (on Windows and macOS, the default PyPI build is CPU-only)
-torch==2.15.0
 
 # Maps and geography (reading PUMA boundary shapefiles, finding neighboring areas)
 geopandas==1.2.0

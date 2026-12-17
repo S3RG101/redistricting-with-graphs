@@ -29,10 +29,16 @@ experiments" in the README):
 
 Representations (--representation, see src/puma_profiles.py): every step
 that makes a decision (clustering, repair) uses the chosen representation's
-profiles and similarity graph. Every score is ALSO measured in the fixed
-reference space (results/puma_feature_means.csv: each PUMA's mean of all 178
-feature columns), which does not depend on the representation, so results of
+profiles and similarity graph. Every score is measured in the fixed reference
+space (results/puma_feature_means.csv: each PUMA's mean of all 178 feature
+columns), which does not depend on the representation, so results of
 different representations can be compared.
+
+Scores (the ones in the report), for the districts before and after balancing:
+  * worst population deviation from the ideal district population
+  * variance of the reference space captured by the districts
+  * mean over fields: the same, computed per field and averaged
+  * split districts: districts that are not one connected piece (should be 0)
 
 Inputs:  results/puma_profiles[_<representation>].csv (step 2),
          results/puma_edges[_<representation>].csv (step 3),
@@ -58,7 +64,7 @@ from sklearn.cluster import AgglomerativeClustering, SpectralClustering
 
 from features import field_of_feature
 from puma_graph import (find_connected_pieces, load_edges, load_feature_means, load_profiles,
-                        neighbors_from_edges, profile_columns, reweight_edges)
+                        neighbors_from_edges, profile_columns)
 from puma_profiles import DEFAULT_REPRESENTATION, REPRESENTATIONS, RESULTS_DIR, representation_suffix
 
 
@@ -461,12 +467,13 @@ def balance_population(assignment, neighbors, population, tolerance, max_steps=1
 # Evaluation
 # ---------------------------------------------------------------------------
 
-def profile_variance_explained(assignment, vectors, population):
+def variance_explained(assignment, vectors, population):
     """
     How well the districts group similar PUMAs, from 0 to 1 (like R^2):
-        1 - (variation of profiles inside districts) / (total variation of profiles)
+        1 - (variation of vectors inside districts) / (total variation of vectors)
     Every PUMA counts in proportion to its population. Higher = more similar
-    communities inside each district.
+    communities inside each district. Called with the reference space vectors,
+    this is the report's "variance of reference space captured".
     """
     weights = population[vectors.index].to_numpy()
     values = vectors.to_numpy()
@@ -489,7 +496,7 @@ def profile_variance_explained(assignment, vectors, population):
 
 def variance_explained_per_field(assignment, vectors, population):
     """
-    Like profile_variance_explained, but separately for every field of the
+    Like variance_explained, but separately for every field of the
     reference space (all the columns of one field, e.g. the 23 SOCP columns,
     count together). Returns a dict field -> value from 0 to 1.
     Lets a field with few columns (e.g. AGEP) count as much as one with many
@@ -524,46 +531,23 @@ def variance_explained_per_field(assignment, vectors, population):
     return result
 
 
-def similarity_cut(assignment, edges):
+def load_reference():
     """
-    Share of the graph's total edge similarity that crosses district borders,
-    from 0 to 1. Lower = fewer pairs of similar neighbors were split apart.
-    (This is close to what spectral clustering optimizes, just as profile
-    variance explained is what Ward optimizes, so both are always reported.)
-    """
-    district_a = assignment[edges["PUMA_A"]].to_numpy()
-    district_b = assignment[edges["PUMA_B"]].to_numpy()
-    crosses_border = district_a != district_b
-    return edges["similarity"][crosses_border].sum() / edges["similarity"].sum()
-
-
-def load_reference(edges):
-    """
-    The fixed reference space used to score every representation:
-      * "vectors": each PUMA's mean of all feature columns (results/puma_feature_means.csv)
-      * "edges":   the same neighbor edges, with similarities measured between
-                   those vectors (same rule as step 3: sigma = median neighbor distance)
+    The fixed reference space used to score every representation: each PUMA's
+    mean of all feature columns (results/puma_feature_means.csv), as a DataFrame.
     """
     feature_means = load_feature_means()
-    return {
-        "vectors": feature_means[profile_columns(feature_means)],
-        "edges": reweight_edges(edges, feature_means),
-    }
+    return feature_means[profile_columns(feature_means)]
 
 
-def evaluate(assignment, neighbors, population, vectors, edges, reference=None):
+def evaluate(assignment, neighbors, population, reference):
     """
-    The key quality numbers of an assignment, as a dict:
+    The report's quality numbers of an assignment, as a dict:
         districts, split_districts, worst_deviation (0.05 = 5%),
-        profile_variance_explained (0-1), similarity_cut (0-1)
-    The last two are measured in the representation's own space and graph,
-    so they can only be compared between results of the SAME representation.
-
-    With a reference (from load_reference), also adds the scores in the
-    fixed reference space, which CAN be compared across representations:
         reference_variance_explained (0-1, all feature columns together),
-        mean_field_variance_explained (0-1, average over fields),
-        reference_similarity_cut (0-1)
+        mean_field_variance_explained (0-1, average over fields)
+    reference is the reference space from load_reference, the same for every
+    representation, so these numbers can be compared across representations.
     """
     ideal = population.sum() / assignment.nunique()
     district_population = population.groupby(assignment).sum()
@@ -575,37 +559,29 @@ def evaluate(assignment, neighbors, population, vectors, edges, reference=None):
         if len(find_connected_pieces(members_of(assignment, district), neighbors)) > 1:
             disconnected = disconnected + 1
 
+    # Variance of the reference space captured: all columns together, then field by field
+    per_field = variance_explained_per_field(assignment, reference, population)
+
     scores = {
         "districts": assignment.nunique(),
         "split_districts": disconnected,
         "worst_deviation": deviation.abs().max(),
-        "profile_variance_explained": profile_variance_explained(assignment, vectors, population),
-        "similarity_cut": similarity_cut(assignment, edges),
+        "reference_variance_explained": variance_explained(assignment, reference, population),
+        "mean_field_variance_explained": float(np.mean(list(per_field.values()))),
     }
-
-    if reference is not None:
-        per_field = variance_explained_per_field(assignment, reference["vectors"], population)
-        scores["reference_variance_explained"] = profile_variance_explained(
-            assignment, reference["vectors"], population)
-        scores["mean_field_variance_explained"] = float(np.mean(list(per_field.values())))
-        scores["reference_similarity_cut"] = similarity_cut(assignment, reference["edges"])
     return scores
 
 
-def summarize(stage_name, assignment, neighbors, population, vectors, edges, reference=None):
-    """Print the key quality numbers of an assignment (a second line for the reference space)."""
-    scores = evaluate(assignment, neighbors, population, vectors, edges, reference)
+def summarize(stage_name, assignment, neighbors, population, reference):
+    """Print the report's quality numbers of an assignment on one line."""
+    scores = evaluate(assignment, neighbors, population, reference)
     print("  " + stage_name.ljust(18)
           + "districts " + str(scores["districts"]).rjust(3)
           + " | split districts " + str(scores["split_districts"]).rjust(2)
-          + " | worst pop. deviation " + ("%+.1f%%" % (100 * scores["worst_deviation"])).rjust(7)
-          + " | profile variance explained " + ("%.1f%%" % (100 * scores["profile_variance_explained"])).rjust(6)
-          + " | similarity cut " + ("%.1f%%" % (100 * scores["similarity_cut"])).rjust(6))
-    if reference is not None:
-        print("  " + "".ljust(18) + "reference space:"
-              + " variance explained " + ("%.1f%%" % (100 * scores["reference_variance_explained"])).rjust(6)
-              + " | mean over fields " + ("%.1f%%" % (100 * scores["mean_field_variance_explained"])).rjust(6)
-              + " | similarity cut " + ("%.1f%%" % (100 * scores["reference_similarity_cut"])).rjust(6))
+          + " | worst pop. deviation " + ("%.1f%%" % (100 * scores["worst_deviation"])).rjust(7)
+          + " | variance of reference space captured "
+          + ("%.1f%%" % (100 * scores["reference_variance_explained"])).rjust(6)
+          + " | mean over fields " + ("%.1f%%" % (100 * scores["mean_field_variance_explained"])).rjust(6))
 
 
 def print_district_table(assignment, population):
@@ -659,15 +635,15 @@ def build_districts(method, pumas, vectors, population, neighbors, edges,
                     random_state=RANDOM_STATE):
     """
     Run the same three steps for any method: cluster -> repair contiguity -> balance population.
-    Returns a dict with the assignment after each step ("raw", "repaired",
-    "balanced") and how many changes each step made.
+    Returns a dict with the assignment before balancing ("raw", straight from
+    the clustering), after balancing ("balanced"), and how many changes the
+    repair and balancing steps made.
     """
     raw = cluster(method, pumas, vectors.to_numpy(), neighbors, edges, number_of_districts, random_state)
     repaired, repair_moves = repair_contiguity(raw, neighbors, edges, population)
     balanced, single_moves, chain_moves = balance_population(repaired, neighbors, population, tolerance)
     return {
         "raw": raw,
-        "repaired": repaired,
         "balanced": balanced,
         "repair_moves": repair_moves,
         "single_moves": single_moves,
@@ -695,7 +671,7 @@ def main():
     arguments = parser.parse_args()
 
     pumas, vectors, population, neighbors, edges = load_inputs(arguments.representation)
-    reference = load_reference(edges)
+    reference = load_reference()
 
     print("Method:", arguments.method, "| representation:", arguments.representation,
           "| PUMAs:", len(pumas), "| districts:", arguments.districts,
@@ -707,9 +683,8 @@ def main():
     raw = result["raw"]
     balanced = result["balanced"]
 
-    summarize("raw clustering", raw, neighbors, population, vectors, edges, reference)
-    summarize("after repair", result["repaired"], neighbors, population, vectors, edges, reference)
-    summarize("after balancing", balanced, neighbors, population, vectors, edges, reference)
+    summarize("before balancing", raw, neighbors, population, reference)
+    summarize("after balancing", balanced, neighbors, population, reference)
     print("  (repair moved", result["repair_moves"], "PUMAs; balancing made", result["single_moves"],
           "single moves and", result["chain_moves"], "chain moves)")
 

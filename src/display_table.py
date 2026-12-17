@@ -1,6 +1,6 @@
 from pums_loader import load_pums_persons
 
-people = load_pums_persons(state="NY")   # pandas DataFrame, one row per person
+people = load_pums_persons(state="NY")
 
 print(people.head(5))
 
